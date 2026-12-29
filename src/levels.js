@@ -77,6 +77,10 @@ export const LEVELS = [
         yawStrength: 1.9,
         directionLabel: "SOUTH ↓",
         label: "DOWNDRAFT",
+        moveAmpX: 38,
+        moveAmpY: 0,
+        moveSpeed: 0.9,
+        phase: 0,
       },
       {
         x: 360,
