@@ -173,6 +173,7 @@ let timeElapsed = 0;
 let missionTime = 0;
 let score = 0;
 let rescuedCount = 0;
+let hudRescuePulse = 0;
 let screenShake = 0;
 let currentAlert = "";
 
@@ -456,6 +457,7 @@ function resetGame(nextState = "playing") {
   missionTime = 0;
   score = 0;
   rescuedCount = 0;
+  hudRescuePulse = 0;
   screenShake = 0;
   currentAlert = "";
 
@@ -589,6 +591,7 @@ function updateEnvironment(dt) {
   }
 
   screenShake = Math.max(0, screenShake - dt * 18);
+  hudRescuePulse = Math.max(0, hudRescuePulse - dt * 2.2);
 }
 
 function applyCurrentInteractions(dt) {
@@ -731,14 +734,17 @@ function rescuePerson(person) {
   person.rescueProgress = 1;
   boat.rescueTarget = null;
   syncBoatOnboardVisuals();
+  const stats = getRescueStats();
+  rescuedCount = stats.rescued + stats.onboard;
+  hudRescuePulse = 1;
   score += 50;
-  addRipple(person.x, person.y, "rgba(253, 224, 71, 0.9)", 12, 64, 0.6);
+  addRipple(person.x, person.y, "rgba(52, 211, 153, 0.9)", 12, 66, 0.62);
   addParticles(person.x, person.y, 12, "#fde047", 30, 100, 2.2, 4.5, 0.28, 0.55);
   addFloatText(
     person.x,
     person.y - 26,
-    `${person.code} ONBOARD (${boat.onboard.length}/${BOAT_CAPACITY})`,
-    "#fde047"
+    `${person.code} RESCUED! (${rescuedCount}/${TARGET_RESCUES})`,
+    "#6ee7b7"
   );
   return true;
 }
@@ -991,7 +997,9 @@ function updateBoat(dt) {
       person.status = "rescued";
     }
     syncBoatOnboardVisuals();
-    rescuedCount = getRescueStats().rescued;
+    const deliveryStats = getRescueStats();
+    rescuedCount = deliveryStats.rescued + deliveryStats.onboard;
+    hudRescuePulse = 1;
     const bonus = count > 1 ? (count - 1) * 50 : 0;
     const earned = count * 150 + bonus;
     score += earned;
@@ -1002,11 +1010,11 @@ function updateBoat(dt) {
     addFloatText(
       DOCK.zoneX + DOCK.zoneW / 2 + 28,
       boat.y - 28,
-      bonus > 0 ? `RESCUED ${codes}! +${earned} (COMBO)` : `RESCUED ${codes}! +${earned}`,
+      bonus > 0 ? `DELIVERED ${codes}! +${earned} (COMBO)` : `DELIVERED ${codes}! +${earned}`,
       "#6ee7b7"
     );
 
-    if (rescuedCount >= TARGET_RESCUES) {
+    if (deliveryStats.rescued >= TARGET_RESCUES) {
       state = "victory";
       currentAlert = "";
     } else {
@@ -2274,20 +2282,26 @@ function drawHUD() {
   ctx.fillStyle = "rgba(56, 189, 248, 0.28)";
   ctx.fillRect(0, HUD_TOP_HEIGHT - 2, WIDTH, 2);
 
-  // Rescued card
-  ctx.fillStyle = "rgba(15, 41, 68, 0.92)";
+  // Rescued card (pulses emerald immediately when a person is rescued or delivered)
+  ctx.fillStyle =
+    hudRescuePulse > 0.05
+      ? `rgba(6, 78, 59, ${0.65 + hudRescuePulse * 0.3})`
+      : "rgba(15, 41, 68, 0.92)";
   roundedRectPath(16, 12, 134, 48, 10);
   ctx.fill();
-  ctx.strokeStyle = "rgba(52, 211, 153, 0.45)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle =
+    hudRescuePulse > 0.05
+      ? `rgba(110, 231, 183, ${0.55 + hudRescuePulse * 0.45})`
+      : "rgba(52, 211, 153, 0.45)";
+  ctx.lineWidth = hudRescuePulse > 0.05 ? 2.4 : 1.5;
   ctx.stroke();
 
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.fillStyle = "#94a3b8";
+  ctx.fillStyle = hudRescuePulse > 0.05 ? "#d1fae5" : "#94a3b8";
   ctx.font = `bold 10px ${FONT}`;
   ctx.fillText("RESCUED", 28, 19);
-  ctx.fillStyle = "#6ee7b7";
+  ctx.fillStyle = hudRescuePulse > 0.05 ? "#a7f3d0" : "#6ee7b7";
   ctx.font = `bold 21px ${FONT}`;
   ctx.fillText(`${rescuedCount} / ${TARGET_RESCUES}`, 28, 33);
 
