@@ -50,7 +50,7 @@ export const LEVELS = [
   {
     id: 2,
     name: "Level 2: Riptide Strait",
-    timeLimit: 95,
+    timeLimit: 105,
     targetRescues: 10,
     tutorialSteps: [],
     currents: [
