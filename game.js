@@ -28,11 +28,13 @@ const DOCK = {
   zoneH: 280,
 };
 
-// Clearly marked coastal rescue locations (pick-up bays / beacons)
+// Clearly marked designated rescue locations (pick-up bays / beacons)
 const rescueLocations = [
   { name: "NORTH COVE", x: 478, y: 274, r: 42 },
   { name: "EAST BAY", x: 965, y: 212, r: 42 },
   { name: "SOUTH POINT", x: 878, y: 582, r: 42 },
+  { name: "SOUTH CHANNEL", x: 640, y: 442, r: 42 },
+  { name: "NORTH RAPID", x: 515, y: 168, r: 40 },
 ];
 
 // Navigable channel buoys marking safe shipping lanes
@@ -365,86 +367,83 @@ function roundedRectPath(x, y, w, h, r) {
   ctx.closePath();
 }
 
-function isValidSurvivorSpot(x, y) {
-  if (x < 270 || x > WIDTH - 64 || y < WATER_TOP + 34 || y > WATER_BOTTOM - 34) {
-    return false;
-  }
-  if (dist(x, y, boat.x, boat.y) < 92) {
-    return false;
-  }
-  if (dist(x, y, whirlpool.x, whirlpool.y) < whirlpool.radius * 0.65) {
-    return false;
-  }
-  for (const obs of obstacles) {
-    if (dist(x, y, obs.x, obs.y) < obs.r + 48) {
-      return false;
-    }
-  }
+const SURVIVOR_COLORS = ["#ff5a1f", "#facc15", "#f43f5e"];
+
+function getRescueStats() {
+  let stranded = 0;
+  let onboard = 0;
+  let rescued = 0;
+  let pending = 0;
   for (const person of survivors) {
-    if (dist(x, y, person.x, person.y) < 96) {
-      return false;
-    }
+    if (person.status === "stranded") stranded++;
+    else if (person.status === "onboard") onboard++;
+    else if (person.status === "rescued") rescued++;
+    else pending++;
   }
-  return true;
+  return { stranded, onboard, rescued, pending, total: TARGET_RESCUES };
 }
 
-function spawnSurvivor(preferredSpots = null) {
-  if (preferredSpots && preferredSpots.length > 0) {
-    const spot = preferredSpots.shift();
-    survivors.push({
-      x: spot.x,
-      y: spot.y,
-      bobPhase: Math.random() * Math.PI * 2,
-      wavePhase: Math.random() * Math.PI * 2,
-      shirtColor: spot.color || "#ff6b2b",
-    });
-    return;
-  }
+function getStrandedSurvivors() {
+  return survivors.filter((p) => p.status === "stranded");
+}
 
-  // Prefer spawning near one of the clearly marked rescue locations when open
-  for (const loc of rescueLocations) {
-    const jx = loc.x + (Math.random() - 0.5) * 38;
-    const jy = loc.y + (Math.random() - 0.5) * 38;
-    if (Math.random() < 0.55 && isValidSurvivorSpot(jx, jy)) {
-      survivors.push({
-        x: jx,
-        y: jy,
-        bobPhase: Math.random() * Math.PI * 2,
-        wavePhase: Math.random() * Math.PI * 2,
-        shirtColor: Math.random() < 0.5 ? "#ff6b2b" : "#f59e0b",
-      });
-      return;
+function syncBoatOnboardVisuals() {
+  boat.onboard = survivors
+    .filter((p) => p.status === "onboard")
+    .map((p) => p.shirtColor);
+}
+
+function activatePendingSurvivors(announce = false) {
+  let activeStranded = getStrandedSurvivors().length;
+  if (activeStranded >= ACTIVE_SURVIVORS) return;
+
+  for (const person of survivors) {
+    if (activeStranded >= ACTIVE_SURVIVORS) break;
+    if (person.status !== "pending") continue;
+
+    // Pick a designated rescue location that does not currently have a stranded person
+    const occupiedIndices = new Set(getStrandedSurvivors().map((p) => p.locationIndex));
+    let locIdx = person.locationIndex;
+    if (occupiedIndices.has(locIdx)) {
+      const freeIdx = rescueLocations.findIndex((_, idx) => !occupiedIndices.has(idx));
+      if (freeIdx !== -1) locIdx = freeIdx;
     }
-  }
 
-  for (let attempt = 0; attempt < 80; attempt++) {
-    const x = 280 + Math.random() * (WIDTH - 360);
-    const y = WATER_TOP + 40 + Math.random() * (WATER_BOTTOM - WATER_TOP - 80);
-    if (isValidSurvivorSpot(x, y)) {
-      survivors.push({
-        x,
-        y,
-        bobPhase: Math.random() * Math.PI * 2,
-        wavePhase: Math.random() * Math.PI * 2,
-        shirtColor: Math.random() < 0.5 ? "#ff6b2b" : "#f59e0b",
-      });
-      return;
+    const loc = rescueLocations[locIdx];
+    person.locationIndex = locIdx;
+    person.locationName = loc.name;
+    // Slight offset so repeat rescues feel alive while staying clearly inside the marked bay
+    person.x = loc.x + (Math.random() - 0.5) * 18;
+    person.y = loc.y + (Math.random() - 0.5) * 18;
+    person.status = "stranded";
+    activeStranded++;
+
+    if (announce) {
+      addRipple(person.x, person.y, "rgba(253, 224, 71, 0.85)", 10, 56, 0.6);
+      addFloatText(person.x, person.y - 26, `NEW SOS: ${person.code}`, "#fde047");
     }
   }
 }
 
 function spawnInitialSurvivors() {
   survivors = [];
-  const preset = [
-    { x: 478, y: 274, color: "#ff6b2b" }, // Rescue Location: North Cove
-    { x: 965, y: 212, color: "#f59e0b" }, // Rescue Location: East Bay
-    { x: 878, y: 582, color: "#ff6b2b" }, // Rescue Location: South Point
-    { x: 520, y: 170, color: "#f59e0b" }, // Risk/reward inside upper current
-    { x: 645, y: 446, color: "#ff6b2b" }, // Mid navigable south channel
-  ];
-  for (let i = 0; i < ACTIVE_SURVIVORS; i++) {
-    spawnSurvivor(preset);
+  for (let i = 0; i < TARGET_RESCUES; i++) {
+    const locIdx = i % rescueLocations.length;
+    const loc = rescueLocations[locIdx];
+    survivors.push({
+      id: i + 1,
+      code: `P${i + 1}`,
+      locationIndex: locIdx,
+      locationName: loc.name,
+      x: loc.x,
+      y: loc.y,
+      bobPhase: Math.random() * Math.PI * 2,
+      wavePhase: Math.random() * Math.PI * 2,
+      shirtColor: SURVIVOR_COLORS[i % SURVIVOR_COLORS.length],
+      status: i < ACTIVE_SURVIVORS ? "stranded" : "pending",
+    });
   }
+  syncBoatOnboardVisuals();
 }
 
 function resetGame(nextState = "playing") {
@@ -554,8 +553,10 @@ function updateEnvironment(dt) {
   }
 
   for (const person of survivors) {
-    person.bobPhase += dt * 2.8;
-    person.wavePhase += dt * 6.5;
+    if (person.status === "stranded") {
+      person.bobPhase += dt * 2.8;
+      person.wavePhase += dt * 6.5;
+    }
   }
 
   for (let i = particles.length - 1; i >= 0; i--) {
@@ -899,20 +900,22 @@ function updateBoat(dt) {
     }
   }
 
-  // Pick up stranded people
-  for (let i = survivors.length - 1; i >= 0; i--) {
-    const person = survivors[i];
-    if (dist(boat.x, boat.y, person.x, person.y) <= boat.radius + 22) {
+  // Pick up stranded people at designated rescue locations
+  for (const person of survivors) {
+    if (person.status !== "stranded") continue;
+    if (dist(boat.x, boat.y, person.x, person.y) <= boat.radius + 24) {
       if (boat.onboard.length < BOAT_CAPACITY) {
-        boat.onboard.push(person.shirtColor);
-        survivors.splice(i, 1);
+        person.status = "onboard";
+        syncBoatOnboardVisuals();
         score += 50;
-        addRipple(person.x, person.y, "rgba(253, 224, 71, 0.8)", 12, 54, 0.55);
-        addFloatText(person.x, person.y - 20, `ONBOARD (${boat.onboard.length}/${BOAT_CAPACITY})`, "#fde047");
-        const remainingNeeded = TARGET_RESCUES - (rescuedCount + boat.onboard.length);
-        if (survivors.length < remainingNeeded && survivors.length < ACTIVE_SURVIVORS) {
-          spawnSurvivor();
-        }
+        addRipple(person.x, person.y, "rgba(253, 224, 71, 0.85)", 12, 58, 0.55);
+        addParticles(person.x, person.y, 10, "#fde047", 25, 90, 2, 4.2, 0.25, 0.5);
+        addFloatText(
+          person.x,
+          person.y - 24,
+          `${person.code} ONBOARD (${boat.onboard.length}/${BOAT_CAPACITY})`,
+          "#fde047"
+        );
       } else if (boat.hitCooldown <= 0) {
         boat.hitCooldown = 0.6;
         addFloatText(boat.x, boat.y - 30, "BOAT FULL — RETURN TO DOCK!", "#fbbf24");
@@ -920,7 +923,7 @@ function updateBoat(dt) {
     }
   }
 
-  // Drop off onboard people at Safe Dock
+  // Drop off onboard people at Safe Dock & mark them as rescued
   const inDockZone =
     boat.x >= DOCK.zoneX - 8 &&
     boat.x <= DOCK.zoneX + DOCK.zoneW + 12 &&
@@ -928,30 +931,32 @@ function updateBoat(dt) {
     boat.y <= DOCK.zoneY + DOCK.zoneH;
 
   if (inDockZone && boat.onboard.length > 0) {
-    const count = boat.onboard.length;
-    boat.onboard = [];
-    rescuedCount += count;
+    const delivered = survivors.filter((p) => p.status === "onboard");
+    const count = delivered.length;
+    for (const person of delivered) {
+      person.status = "rescued";
+    }
+    syncBoatOnboardVisuals();
+    rescuedCount = getRescueStats().rescued;
     const bonus = count > 1 ? (count - 1) * 50 : 0;
     const earned = count * 150 + bonus;
     score += earned;
     boat.hull = Math.min(boat.maxHull, boat.hull + count * 8);
     addRipple(boat.x, boat.y, "rgba(52, 211, 153, 0.9)", 16, 108, 0.85);
     addParticles(boat.x, boat.y, 16, "#6ee7b7", 40, 140, 3, 5.5, 0.35, 0.75);
+    const codes = delivered.map((p) => p.code).join(", ");
     addFloatText(
-      DOCK.zoneX + DOCK.zoneW / 2 + 24,
+      DOCK.zoneX + DOCK.zoneW / 2 + 28,
       boat.y - 28,
-      bonus > 0 ? `RESCUED ${count}! +${earned} (COMBO)` : `RESCUED +${earned}`,
+      bonus > 0 ? `RESCUED ${codes}! +${earned} (COMBO)` : `RESCUED ${codes}! +${earned}`,
       "#6ee7b7"
     );
-
-    const needed = TARGET_RESCUES - rescuedCount;
-    while (survivors.length < Math.min(ACTIVE_SURVIVORS, needed)) {
-      spawnSurvivor();
-    }
 
     if (rescuedCount >= TARGET_RESCUES) {
       state = "victory";
       currentAlert = "";
+    } else {
+      activatePendingSurvivors(true);
     }
   }
 
@@ -1310,39 +1315,63 @@ function drawSafeDock() {
 }
 
 function drawRescueLocations() {
-  for (const loc of rescueLocations) {
-    const pulse = 0.5 + Math.sin(timeElapsed * 2.6 + loc.x * 0.01) * 0.25;
+  for (let idx = 0; idx < rescueLocations.length; idx++) {
+    const loc = rescueLocations[idx];
+    const hasStranded = survivors.some((p) => p.locationIndex === idx && p.status === "stranded");
+    const hasOnboard = survivors.some((p) => p.locationIndex === idx && p.status === "onboard");
+    const pulse = 0.5 + Math.sin(timeElapsed * (hasStranded ? 3.8 : 2.2) + loc.x * 0.01) * 0.25;
+
     ctx.save();
 
-    // Soft glowing rescue zone circle
-    ctx.fillStyle = `rgba(45, 212, 191, ${0.09 + pulse * 0.05})`;
+    // Status-tinted zone circle
+    if (hasStranded) {
+      ctx.fillStyle = `rgba(250, 204, 21, ${0.12 + pulse * 0.08})`;
+    } else if (hasOnboard) {
+      ctx.fillStyle = "rgba(56, 189, 248, 0.1)";
+    } else {
+      ctx.fillStyle = `rgba(45, 212, 191, ${0.07 + pulse * 0.04})`;
+    }
     ctx.beginPath();
     ctx.arc(loc.x, loc.y, loc.r, 0, Math.PI * 2);
     ctx.fill();
 
-    // Dashed perimeter
+    // Dashed perimeter matching rescue status
     ctx.setLineDash([7, 7]);
-    ctx.lineDashOffset = -timeElapsed * 16;
-    ctx.strokeStyle = `rgba(94, 234, 212, ${0.52 + pulse * 0.28})`;
-    ctx.lineWidth = 2;
+    ctx.lineDashOffset = -timeElapsed * (hasStranded ? 24 : 14);
+    ctx.strokeStyle = hasStranded
+      ? `rgba(253, 224, 71, ${0.68 + pulse * 0.28})`
+      : hasOnboard
+        ? "rgba(125, 211, 252, 0.62)"
+        : `rgba(52, 211, 153, ${0.5 + pulse * 0.2})`;
+    ctx.lineWidth = hasStranded ? 2.6 : 1.9;
     ctx.beginPath();
     ctx.arc(loc.x, loc.y, loc.r, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Small rescue beacon cross icon at bottom of circle
-    ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-    roundedRectPath(loc.x - 42, loc.y + loc.r - 4, 84, 18, 9);
+    // Status label badge below circle
+    const labelText = hasStranded
+      ? `✚ ${loc.name} • SOS`
+      : hasOnboard
+        ? `⛵ ${loc.name} • EN ROUTE`
+        : `✓ ${loc.name} • CLEAR`;
+    ctx.font = `bold 9.2px ${FONT}`;
+    const pillW = Math.max(88, ctx.measureText(labelText).width + 16);
+    ctx.fillStyle = hasStranded
+      ? "rgba(127, 29, 29, 0.9)"
+      : hasOnboard
+        ? "rgba(12, 74, 110, 0.88)"
+        : "rgba(6, 78, 59, 0.85)";
+    roundedRectPath(loc.x - pillW / 2, loc.y + loc.r - 4, pillW, 18, 9);
     ctx.fill();
-    ctx.strokeStyle = "rgba(94, 234, 212, 0.65)";
+    ctx.strokeStyle = hasStranded ? "#fde047" : hasOnboard ? "#7dd3fc" : "#34d399";
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillStyle = "#99f6e4";
-    ctx.font = `bold 9.5px ${FONT}`;
-    ctx.fillText(`✚ ${loc.name}`, loc.x, loc.y + loc.r + 5.5);
+    ctx.fillStyle = hasStranded ? "#fef9c3" : hasOnboard ? "#e0f2fe" : "#a7f3d0";
+    ctx.fillText(labelText, loc.x, loc.y + loc.r + 5.5);
 
     ctx.restore();
   }
@@ -1640,74 +1669,121 @@ function drawIslandsAndRocks() {
 
 function drawSurvivors() {
   for (const person of survivors) {
+    if (person.status !== "stranded") continue;
+
     const bobY = Math.sin(person.bobPhase) * 2.5;
-    const rippleT = (person.bobPhase * 0.32) % 1;
-    const rippleR = 14 + rippleT * 28;
-    const rippleAlpha = (1 - rippleT) * 0.6;
+    const rippleT = (person.bobPhase * 0.34) % 1;
+    const rippleT2 = (person.bobPhase * 0.34 + 0.5) % 1;
 
     ctx.save();
     ctx.translate(person.x, person.y + bobY);
 
-    ctx.strokeStyle = `rgba(253, 224, 71, ${rippleAlpha})`;
-    ctx.lineWidth = 2.2;
+    // Warm high-contrast spotlight glow on water for instant visibility
+    const halo = ctx.createRadialGradient(0, 0, 4, 0, 0, 34);
+    halo.addColorStop(0, "rgba(254, 240, 138, 0.45)");
+    halo.addColorStop(0.55, "rgba(251, 146, 60, 0.2)");
+    halo.addColorStop(1, "rgba(251, 146, 60, 0)");
+    ctx.fillStyle = halo;
     ctx.beginPath();
-    ctx.arc(0, 0, rippleR, 0, Math.PI * 2);
+    ctx.arc(0, 0, 34, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dual staggered expanding SOS sonar ripples
+    ctx.strokeStyle = `rgba(254, 240, 138, ${(1 - rippleT) * 0.72})`;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14 + rippleT * 30, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+    ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - rippleT2) * 0.5})`;
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.arc(0, 0, 14, 0, Math.PI * 2);
+    ctx.arc(0, 0, 14 + rippleT2 * 26, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Floating red-and-white striped life ring
+    ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+    ctx.beginPath();
+    ctx.arc(0, 0, 15, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = "#ef4444";
+    ctx.fillStyle = "#dc2626";
     for (let i = 0; i < 4; i++) {
       const sa = i * (Math.PI / 2) + person.bobPhase * 0.1;
       ctx.beginPath();
-      ctx.arc(0, 0, 14, sa - 0.28, sa + 0.28);
-      ctx.arc(0, 0, 8.5, sa + 0.28, sa - 0.28, true);
+      ctx.arc(0, 0, 15, sa - 0.3, sa + 0.3);
+      ctx.arc(0, 0, 9, sa + 0.3, sa - 0.3, true);
       ctx.closePath();
       ctx.fill();
     }
     ctx.fillStyle = "#0e5078";
     ctx.beginPath();
-    ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
+    ctx.arc(0, 0, 9, 0, Math.PI * 2);
     ctx.fill();
 
-    const wave = Math.sin(person.wavePhase) * 5;
-    ctx.strokeStyle = "#fde68a";
-    ctx.lineWidth = 3.5;
+    // Waving arms
+    const wave = Math.sin(person.wavePhase) * 5.5;
+    ctx.strokeStyle = "#fef08a";
+    ctx.lineWidth = 3.8;
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(-6, 0);
-    ctx.lineTo(-14, -7 + wave);
+    ctx.lineTo(-15.5, -7.5 + wave);
     ctx.moveTo(6, 0);
-    ctx.lineTo(14, -7 - wave);
+    ctx.lineTo(15.5, -7.5 - wave);
     ctx.stroke();
 
+    // High-visibility safety life vest with white reflective harness stripes
     ctx.fillStyle = person.shirtColor;
     ctx.beginPath();
-    ctx.ellipse(0, 1, 8.5, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 1.5, 9.5, 6.8, 0, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = "#431407";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
 
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-4, -3.5);
+    ctx.lineTo(-2.5, 6);
+    ctx.moveTo(4, -3.5);
+    ctx.lineTo(2.5, 6);
+    ctx.stroke();
+
+    // Head with crisp dark outline
     ctx.fillStyle = "#fef08a";
     ctx.beginPath();
-    ctx.arc(0, -1.5, 5.2, 0, Math.PI * 2);
+    ctx.arc(0, -2, 5.6, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = "#78350f";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    const badgeY = -28 + Math.sin(person.bobPhase * 1.4) * 2;
+    // Vivid floating distress status badge with person ID (e.g. "SOS • P1")
+    const badgeY = -31 + Math.sin(person.bobPhase * 1.4) * 2;
+    const badgeText = `SOS • ${person.code}`;
+    ctx.font = `bold 9.8px ${FONT}`;
+    const bw = Math.max(54, ctx.measureText(badgeText).width + 14);
     ctx.fillStyle = "#dc2626";
-    roundedRectPath(-20, badgeY - 9, 40, 17, 8);
+    roundedRectPath(-bw / 2, badgeY - 9, bw, 17, 8);
     ctx.fill();
     ctx.strokeStyle = "#fef08a";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.5;
     ctx.stroke();
-    ctx.fillStyle = "#fff";
-    ctx.font = `bold 10px ${FONT}`;
+
+    // Downward pointer arrow beneath badge
+    ctx.fillStyle = "#fef08a";
+    ctx.beginPath();
+    ctx.moveTo(-4, badgeY + 8);
+    ctx.lineTo(4, badgeY + 8);
+    ctx.lineTo(0, badgeY + 13);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#ffffff";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("SOS", 0, badgeY);
+    ctx.fillText(badgeText, 0, badgeY);
 
     ctx.restore();
   }
@@ -1720,14 +1796,15 @@ function drawGuidanceArrow() {
   let ty = DOCK.zoneY + DOCK.zoneH / 2;
   let color = "#34d399";
 
-  if (boat.onboard.length === 0 && survivors.length > 0) {
-    let nearest = survivors[0];
+  const strandedList = getStrandedSurvivors();
+  if (boat.onboard.length === 0 && strandedList.length > 0) {
+    let nearest = strandedList[0];
     let bestD = dist(boat.x, boat.y, nearest.x, nearest.y);
-    for (let i = 1; i < survivors.length; i++) {
-      const d = dist(boat.x, boat.y, survivors[i].x, survivors[i].y);
+    for (let i = 1; i < strandedList.length; i++) {
+      const d = dist(boat.x, boat.y, strandedList[i].x, strandedList[i].y);
       if (d < bestD) {
         bestD = d;
-        nearest = survivors[i];
+        nearest = strandedList[i];
       }
     }
     tx = nearest.x;
@@ -2262,6 +2339,67 @@ function drawHUD() {
 
   drawSmallHudButton(uiButtons.pause, state === "paused" ? "▶" : "❚❚", "P");
   drawSmallHudButton(uiButtons.restart, "↻", "R");
+
+  // Compact live per-person rescue status tracker (P1..P10)
+  const stats = getRescueStats();
+  const trX = 16;
+  const trY = HUD_TOP_HEIGHT + 8;
+  const trW = 266;
+  const trH = 44;
+  ctx.fillStyle = "rgba(7, 22, 38, 0.86)";
+  roundedRectPath(trX, trY, trW, trH, 10);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.font = `bold 9.5px ${FONT}`;
+  ctx.fillStyle = "#fca5a5";
+  ctx.fillText(`● SOS: ${stats.stranded}`, trX + 11, trY + 13);
+  ctx.fillStyle = "#fde047";
+  ctx.fillText(`● BOAT: ${stats.onboard}`, trX + 74, trY + 13);
+  ctx.fillStyle = "#6ee7b7";
+  ctx.fillText(`● SAFE: ${stats.rescued}/${stats.total}`, trX + 144, trY + 13);
+
+  for (let i = 0; i < survivors.length; i++) {
+    const p = survivors[i];
+    const px = trX + 11 + i * 24.5;
+    const py = trY + 24;
+    let bg = "rgba(51, 65, 85, 0.72)";
+    let border = "rgba(148, 163, 184, 0.4)";
+    let fg = "#cbd5e1";
+    let mark = `${p.id}`;
+
+    if (p.status === "stranded") {
+      bg = "#dc2626";
+      border = "#fef08a";
+      fg = "#ffffff";
+    } else if (p.status === "onboard") {
+      bg = "#ca8a04";
+      border = "#fef08a";
+      fg = "#fefce8";
+    } else if (p.status === "rescued") {
+      bg = "#059669";
+      border = "#a7f3d0";
+      fg = "#ecfdf5";
+      mark = "✓";
+    }
+
+    ctx.fillStyle = bg;
+    roundedRectPath(px, py, 21, 14, 4);
+    ctx.fill();
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = fg;
+    ctx.font = `bold 8.5px ${FONT}`;
+    ctx.fillText(mark, px + 10.5, py + 7.5);
+  }
 
   // Bottom bar with clear map legend
   const barY = HEIGHT - HUD_BOTTOM_HEIGHT;
