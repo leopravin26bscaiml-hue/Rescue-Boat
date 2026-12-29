@@ -79,36 +79,42 @@ const currents = [
     y: 112,
     w: 295,
     h: 112,
+    cornerR: 18,
     vx: 190,
     vy: 14,
     yawStrength: 1.75,
     directionLabel: "EAST →",
     label: "STRONG CURRENT",
     active: false,
+    wasActive: false,
   },
   {
     x: 762,
     y: 195,
     w: 128,
     h: 290,
+    cornerR: 18,
     vx: -10,
     vy: 195,
     yawStrength: 1.85,
     directionLabel: "SOUTH ↓",
     label: "DOWNDRAFT",
     active: false,
+    wasActive: false,
   },
   {
     x: 360,
     y: 505,
     w: 320,
     h: 114,
+    cornerR: 18,
     vx: -195,
     vy: -12,
     yawStrength: 1.85,
     directionLabel: "WEST ←",
     label: "RIP CURRENT",
     active: false,
+    wasActive: false,
   },
 ];
 
@@ -122,6 +128,7 @@ const whirlpool = {
   yawStrength: 2.35,
   angle: 0,
   active: false,
+  wasActive: false,
 };
 
 // Coastal land hazards (shared collision & shoreline rendering)
@@ -221,6 +228,9 @@ const boat = {
   currentTorque: 0,
   activeCurrentLabel: "",
   activeCurrentDir: "",
+  activeZoneOverlap: 0,
+  activeZoneContact: null,
+  currentToastCooldown: 0,
   // Status
   hull: 100,
   maxHull: 100,
@@ -281,6 +291,63 @@ function lerpAngle(current, target, factor) {
 
 function pointInRect(px, py, rect) {
   return px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h;
+}
+
+// Accurate circle vs rounded-rectangle overlap (matches drawn current zone shape)
+function getCurrentZoneOverlap(cx, cy, circleR, zone) {
+  const cornerR = zone.cornerR || 18;
+  const halfW = zone.w / 2;
+  const halfH = zone.h / 2;
+  const centerX = zone.x + halfW;
+  const centerY = zone.y + halfH;
+
+  const innerW = Math.max(0, halfW - cornerR);
+  const innerH = Math.max(0, halfH - cornerR);
+  const dx = cx - centerX;
+  const dy = cy - centerY;
+  const qx = clamp(dx, -innerW, innerW);
+  const qy = clamp(dy, -innerH, innerH);
+  const rx = dx - qx;
+  const ry = dy - qy;
+  const distToInner = Math.hypot(rx, ry);
+
+  const signedDist = distToInner - cornerR;
+  if (signedDist >= circleR) {
+    return { colliding: false, overlap: 0, strengthFactor: 0, contactX: cx, contactY: cy };
+  }
+
+  const overlap = clamp((circleR - signedDist) / (circleR * 2), 0, 1);
+  const strengthFactor = 0.25 + 0.75 * overlap;
+
+  let contactX = cx;
+  let contactY = cy;
+  if (distToInner > 0.001) {
+    contactX = centerX + qx + (rx / distToInner) * cornerR;
+    contactY = centerY + qy + (ry / distToInner) * cornerR;
+  }
+
+  return { colliding: true, overlap, strengthFactor, contactX, contactY };
+}
+
+// Accurate circle vs whirlpool overlap (detects as soon as bow enters warning ring)
+function getWhirlpoolOverlap(cx, cy, circleR, pool) {
+  const dx = pool.x - cx;
+  const dy = pool.y - cy;
+  const d = Math.hypot(dx, dy);
+  const combinedR = pool.radius + circleR;
+  if (d >= combinedR) {
+    return { colliding: false, overlap: 0, intensity: 0, dist: d, nx: 0, ny: 0, contactX: cx, contactY: cy };
+  }
+
+  const overlap = clamp((combinedR - d) / (circleR * 2), 0, 1);
+  const radial = clamp(1 - d / pool.radius, 0, 1);
+  const intensity = Math.max(0.22 * overlap, radial);
+  const nx = d > 0.001 ? dx / d : 0;
+  const ny = d > 0.001 ? dy / d : 0;
+  const contactX = pool.x - nx * Math.min(d, pool.radius);
+  const contactY = pool.y - ny * Math.min(d, pool.radius);
+
+  return { colliding: true, overlap, intensity, dist: d, nx, ny, contactX, contactY };
 }
 
 function roundedRectPath(x, y, w, h, r) {
@@ -410,8 +477,15 @@ function resetGame(nextState = "playing") {
   boat.currentTorque = 0;
   boat.activeCurrentLabel = "";
   boat.activeCurrentDir = "";
-  for (const c of currents) c.active = false;
+  boat.activeZoneOverlap = 0;
+  boat.activeZoneContact = null;
+  boat.currentToastCooldown = 0;
+  for (const c of currents) {
+    c.active = false;
+    c.wasActive = false;
+  }
   whirlpool.active = false;
+  whirlpool.wasActive = false;
 
   particles = [];
   ripples = [];
@@ -509,6 +583,138 @@ function updateEnvironment(dt) {
   screenShake = Math.max(0, screenShake - dt * 18);
 }
 
+function applyCurrentInteractions(dt) {
+  if (boat.currentToastCooldown > 0) boat.currentToastCooldown -= dt;
+
+  boat.inCurrent = false;
+  boat.inWhirlpool = false;
+  boat.activeCurrentLabel = "";
+  boat.activeCurrentDir = "";
+  boat.activeZoneOverlap = 0;
+  boat.activeZoneContact = null;
+
+  let targetCurrentFx = 0;
+  let targetCurrentFy = 0;
+  let targetCurrentTorque = 0;
+  let strongestWeight = 0;
+
+  // 1) Directional rectangular current zones (hull-to-rounded-rect collision)
+  for (const c of currents) {
+    c.wasActive = c.active;
+    const hit = getCurrentZoneOverlap(boat.x, boat.y, boat.radius, c);
+    c.active = hit.colliding;
+
+    if (hit.colliding) {
+      boat.inCurrent = true;
+      targetCurrentFx += c.vx * hit.strengthFactor;
+      targetCurrentFy += c.vy * hit.strengthFactor;
+
+      const flowAngle = Math.atan2(c.vy, c.vx);
+      const angleDiff = ((flowAngle - boat.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+      targetCurrentTorque += Math.sin(angleDiff) * c.yawStrength * hit.strengthFactor;
+
+      if (hit.strengthFactor > strongestWeight) {
+        strongestWeight = hit.strengthFactor;
+        boat.activeCurrentLabel = c.label;
+        boat.activeCurrentDir = c.directionLabel;
+        boat.activeZoneOverlap = hit.overlap;
+        boat.activeZoneContact = { x: hit.contactX, y: hit.contactY };
+      }
+
+      // Entry interaction event
+      if (!c.wasActive) {
+        addRipple(hit.contactX, hit.contactY, "rgba(253, 186, 116, 0.85)", 8, 44, 0.48);
+        addParticles(hit.contactX, hit.contactY, 8, "rgba(224, 242, 254, 0.85)", 30, 95, 2, 4, 0.22, 0.48);
+        screenShake = Math.max(screenShake, 2.8);
+        if (boat.currentToastCooldown <= 0) {
+          addFloatText(boat.x, boat.y - 30, `${c.label}!`, "#fdba74");
+          boat.currentToastCooldown = 1.25;
+        }
+      }
+    } else if (c.wasActive) {
+      // Exit interaction event
+      addRipple(boat.x, boat.y, "rgba(186, 230, 253, 0.55)", 14, 48, 0.42);
+    }
+  }
+
+  // 2) Whirlpool rotating hazard zone (hull-to-circle collision)
+  whirlpool.wasActive = whirlpool.active;
+  const wp = getWhirlpoolOverlap(boat.x, boat.y, boat.radius, whirlpool);
+  whirlpool.active = wp.colliding;
+
+  if (wp.colliding) {
+    boat.inWhirlpool = true;
+    const tx = -wp.ny;
+    const ty = wp.nx;
+    // Soften radial inward pull right at the vortex eye so the boat orbits smoothly instead of jittering
+    const eyeFactor = wp.dist < 16 ? wp.dist / 16 : 1;
+    targetCurrentFx +=
+      wp.nx * whirlpool.pullStrength * (0.45 + wp.intensity) * eyeFactor +
+      tx * whirlpool.spinStrength * (0.55 + wp.intensity * 0.7);
+    targetCurrentFy +=
+      wp.ny * whirlpool.pullStrength * (0.45 + wp.intensity) * eyeFactor +
+      ty * whirlpool.spinStrength * (0.55 + wp.intensity * 0.7);
+    targetCurrentTorque += (0.85 + wp.intensity * 1.15) * whirlpool.yawStrength;
+
+    // Whirlpool takes HUD priority when overlapping with a stream
+    boat.activeCurrentLabel = "WHIRLPOOL";
+    boat.activeCurrentDir = "SPIRAL PULL!";
+    boat.activeZoneOverlap = wp.overlap;
+    boat.activeZoneContact = { x: wp.contactX, y: wp.contactY };
+
+    if (!whirlpool.wasActive) {
+      addRipple(wp.contactX, wp.contactY, "rgba(248, 113, 113, 0.88)", 10, 52, 0.55);
+      addParticles(wp.contactX, wp.contactY, 10, "rgba(224, 242, 254, 0.9)", 35, 110, 2.2, 4.5, 0.25, 0.52);
+      screenShake = Math.max(screenShake, 3.6);
+      if (boat.currentToastCooldown <= 0) {
+        addFloatText(boat.x, boat.y - 32, "WHIRLPOOL PULL!", "#fca5a5");
+        boat.currentToastCooldown = 1.25;
+      }
+    }
+  } else if (whirlpool.wasActive) {
+    addRipple(boat.x, boat.y, "rgba(186, 230, 253, 0.65)", 14, 54, 0.45);
+  }
+
+  // Smoothly blend external current momentum & directional torque
+  const curBlend = 1 - Math.exp(-boat.currentBlendRate * dt);
+  boat.currentVx += (targetCurrentFx - boat.currentVx) * curBlend;
+  boat.currentVy += (targetCurrentFy - boat.currentVy) * curBlend;
+  boat.currentTorque += (targetCurrentTorque - boat.currentTorque) * curBlend;
+
+  if (Math.hypot(boat.currentVx, boat.currentVy) < 0.8 && targetCurrentFx === 0 && targetCurrentFy === 0) {
+    boat.currentVx = 0;
+    boat.currentVy = 0;
+  }
+  if (Math.abs(boat.currentTorque) < 0.01 && targetCurrentTorque === 0) {
+    boat.currentTorque = 0;
+  }
+
+  // Apply rotational twist & translational drift from currents (player can counter-steer/boost out)
+  boat.angle += boat.currentTorque * dt;
+  boat.x += (boat.vx + boat.currentVx) * dt;
+  boat.y += (boat.vy + boat.currentVy) * dt;
+
+  // Scaled hazard hull wear & spray feedback based on overlap depth
+  if (boat.inWhirlpool) {
+    currentAlert = "whirlpool";
+    boat.hull = Math.max(0, boat.hull - (9 + 8 * boat.activeZoneOverlap) * dt);
+    screenShake = Math.max(screenShake, 1.4 + boat.activeZoneOverlap * 1.4);
+    if (Math.random() < 0.45) {
+      addParticles(boat.x, boat.y, 1, "rgba(224, 242, 254, 0.82)", 20, 75, 2, 4, 0.25, 0.5);
+    }
+  } else if (boat.inCurrent) {
+    currentAlert = "current";
+    boat.hull = Math.max(0, boat.hull - (3.5 + 4.5 * boat.activeZoneOverlap) * dt);
+    if (Math.random() < 0.35) {
+      const spX = boat.activeZoneContact ? boat.activeZoneContact.x : boat.x;
+      const spY = boat.activeZoneContact ? boat.activeZoneContact.y : boat.y;
+      addParticles(spX, spY, 1, "rgba(255, 255, 255, 0.75)", 15, 55, 2, 3.5, 0.2, 0.45);
+    }
+  } else {
+    currentAlert = "";
+  }
+}
+
 function updateBoat(dt) {
   missionTime += dt;
   if (boat.hitCooldown > 0) boat.hitCooldown -= dt;
@@ -599,96 +805,8 @@ function updateBoat(dt) {
   boat.forwardSpeed = forwardVel;
   boat.speed = Math.hypot(boat.vx, boat.vy);
 
-  // Apply dangerous directional currents (movement push + heading yaw torque)
-  boat.inCurrent = false;
-  boat.inWhirlpool = false;
-  boat.activeCurrentLabel = "";
-  boat.activeCurrentDir = "";
-  let targetCurrentFx = 0;
-  let targetCurrentFy = 0;
-  let targetCurrentTorque = 0;
-
-  for (const c of currents) {
-    c.active = false;
-    if (pointInRect(boat.x, boat.y, c)) {
-      c.active = true;
-      boat.inCurrent = true;
-      boat.activeCurrentLabel = c.label;
-      boat.activeCurrentDir = c.directionLabel;
-
-      // Smooth edge-to-core falloff (58% at edge, 100% deep inside the stream)
-      const edgeX = Math.min(boat.x - c.x, c.x + c.w - boat.x) / Math.min(36, c.w * 0.5);
-      const edgeY = Math.min(boat.y - c.y, c.y + c.h - boat.y) / Math.min(36, c.h * 0.5);
-      const zoneDepth = clamp(Math.min(edgeX, edgeY), 0, 1);
-      const strengthFactor = 0.58 + 0.42 * zoneDepth;
-
-      targetCurrentFx += c.vx * strengthFactor;
-      targetCurrentFy += c.vy * strengthFactor;
-
-      // Cross-flow yaw torque twists the bow downstream when crossing a current
-      const flowAngle = Math.atan2(c.vy, c.vx);
-      const angleDiff = ((flowAngle - boat.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-      targetCurrentTorque += Math.sin(angleDiff) * c.yawStrength * strengthFactor;
-    }
-  }
-
-  // Apply whirlpool swirling current (inward pull + tangential push + rotational spin torque)
-  whirlpool.active = false;
-  const wdx = whirlpool.x - boat.x;
-  const wdy = whirlpool.y - boat.y;
-  const wDist = Math.hypot(wdx, wdy);
-  if (wDist < whirlpool.radius) {
-    whirlpool.active = true;
-    boat.inWhirlpool = true;
-    boat.activeCurrentLabel = "WHIRLPOOL";
-    boat.activeCurrentDir = "SPIRAL PULL!";
-    const intensity = 1 - wDist / whirlpool.radius;
-    const nx = wDist > 0.01 ? wdx / wDist : 0;
-    const ny = wDist > 0.01 ? wdy / wDist : 0;
-    const tx = -ny;
-    const ty = nx;
-    targetCurrentFx += nx * whirlpool.pullStrength * (0.45 + intensity) + tx * whirlpool.spinStrength * (0.55 + intensity * 0.7);
-    targetCurrentFy += ny * whirlpool.pullStrength * (0.45 + intensity) + ty * whirlpool.spinStrength * (0.55 + intensity * 0.7);
-    targetCurrentTorque += (0.85 + intensity * 1.15) * whirlpool.yawStrength;
-  }
-
-  // Smoothly blend external current momentum & directional torque
-  const curBlend = 1 - Math.exp(-boat.currentBlendRate * dt);
-  boat.currentVx += (targetCurrentFx - boat.currentVx) * curBlend;
-  boat.currentVy += (targetCurrentFy - boat.currentVy) * curBlend;
-  boat.currentTorque += (targetCurrentTorque - boat.currentTorque) * curBlend;
-  if (Math.hypot(boat.currentVx, boat.currentVy) < 0.8 && targetCurrentFx === 0 && targetCurrentFy === 0) {
-    boat.currentVx = 0;
-    boat.currentVy = 0;
-  }
-  if (Math.abs(boat.currentTorque) < 0.01 && targetCurrentTorque === 0) {
-    boat.currentTorque = 0;
-  }
-
-  // Apply rotational twist from currents (player can still counter-steer)
-  boat.angle += boat.currentTorque * dt;
-
-  // Move boat (player propulsion + current drift)
-  boat.x += (boat.vx + boat.currentVx) * dt;
-  boat.y += (boat.vy + boat.currentVy) * dt;
-
-  // Hazard feedback & fair hull wear inside dangerous currents
-  if (boat.inWhirlpool) {
-    currentAlert = "whirlpool";
-    boat.hull = Math.max(0, boat.hull - 15 * dt);
-    screenShake = Math.max(screenShake, 2.2);
-    if (Math.random() < 0.4) {
-      addParticles(boat.x, boat.y, 1, "rgba(224, 242, 254, 0.8)", 20, 75, 2, 4, 0.25, 0.5);
-    }
-  } else if (boat.inCurrent) {
-    currentAlert = "current";
-    boat.hull = Math.max(0, boat.hull - 7.5 * dt);
-    if (Math.random() < 0.3) {
-      addParticles(boat.x, boat.y, 1, "rgba(255, 255, 255, 0.7)", 15, 55, 2, 3.5, 0.2, 0.45);
-    }
-  } else {
-    currentAlert = "";
-  }
+  // Collision & interaction detection with dangerous current zones & whirlpool
+  applyCurrentInteractions(dt);
 
   // Keep boat off the sandy west shoreline and within water bounds
   boat.x = clamp(boat.x, boat.radius + 42, WIDTH - boat.radius - 8);
@@ -1334,9 +1452,9 @@ function drawWhirlpool() {
   ctx.save();
 
   const grad = ctx.createRadialGradient(x, y, 8, x, y, radius);
-  grad.addColorStop(0, "rgba(2, 12, 27, 0.9)");
-  grad.addColorStop(0.5, "rgba(12, 42, 74, 0.58)");
-  grad.addColorStop(0.85, "rgba(249, 115, 22, 0.24)");
+  grad.addColorStop(0, "rgba(2, 12, 27, 0.92)");
+  grad.addColorStop(0.5, whirlpool.active ? "rgba(127, 29, 29, 0.5)" : "rgba(12, 42, 74, 0.58)");
+  grad.addColorStop(0.85, whirlpool.active ? "rgba(248, 113, 113, 0.38)" : "rgba(249, 115, 22, 0.24)");
   grad.addColorStop(1, "rgba(249, 115, 22, 0)");
   ctx.fillStyle = grad;
   ctx.beginPath();
@@ -1344,9 +1462,9 @@ function drawWhirlpool() {
   ctx.fill();
 
   ctx.setLineDash([9, 8]);
-  ctx.lineDashOffset = -timeElapsed * 35;
-  ctx.strokeStyle = "rgba(248, 113, 113, 0.78)";
-  ctx.lineWidth = 2.6;
+  ctx.lineDashOffset = -timeElapsed * (whirlpool.active ? 64 : 35);
+  ctx.strokeStyle = whirlpool.active ? "rgba(254, 202, 202, 0.96)" : "rgba(248, 113, 113, 0.78)";
+  ctx.lineWidth = whirlpool.active ? 3.5 : 2.6;
   ctx.beginPath();
   ctx.arc(x, y, radius, 0, Math.PI * 2);
   ctx.stroke();
