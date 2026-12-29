@@ -13,6 +13,8 @@ const WATER_BOTTOM = HEIGHT - HUD_BOTTOM_HEIGHT - 6;
 const TARGET_RESCUES = 10;
 const BOAT_CAPACITY = 3;
 const ACTIVE_SURVIVORS = 5;
+const RESCUE_RANGE = 68;
+const RESCUE_HOLD_TIME = 0.65;
 
 const FONT = '"Segoe UI", system-ui, -apple-system, sans-serif';
 
@@ -233,6 +235,8 @@ const boat = {
   activeZoneOverlap: 0,
   activeZoneContact: null,
   currentToastCooldown: 0,
+  fullToastCooldown: 0,
+  rescueTarget: null,
   // Status
   hull: 100,
   maxHull: 100,
@@ -441,6 +445,7 @@ function spawnInitialSurvivors() {
       wavePhase: Math.random() * Math.PI * 2,
       shirtColor: SURVIVOR_COLORS[i % SURVIVOR_COLORS.length],
       status: i < ACTIVE_SURVIVORS ? "stranded" : "pending",
+      rescueProgress: 0,
     });
   }
   syncBoatOnboardVisuals();
@@ -479,6 +484,8 @@ function resetGame(nextState = "playing") {
   boat.activeZoneOverlap = 0;
   boat.activeZoneContact = null;
   boat.currentToastCooldown = 0;
+  boat.fullToastCooldown = 0;
+  boat.rescueTarget = null;
   for (const c of currents) {
     c.active = false;
     c.wasActive = false;
@@ -716,6 +723,73 @@ function applyCurrentInteractions(dt) {
   }
 }
 
+function rescuePerson(person) {
+  if (!person || person.status !== "stranded") return false;
+  if (boat.onboard.length >= BOAT_CAPACITY) return false;
+
+  person.status = "onboard";
+  person.rescueProgress = 1;
+  boat.rescueTarget = null;
+  syncBoatOnboardVisuals();
+  score += 50;
+  addRipple(person.x, person.y, "rgba(253, 224, 71, 0.9)", 12, 64, 0.6);
+  addParticles(person.x, person.y, 12, "#fde047", 30, 100, 2.2, 4.5, 0.28, 0.55);
+  addFloatText(
+    person.x,
+    person.y - 26,
+    `${person.code} ONBOARD (${boat.onboard.length}/${BOAT_CAPACITY})`,
+    "#fde047"
+  );
+  return true;
+}
+
+function updateRescueInteraction(dt) {
+  if (boat.fullToastCooldown > 0) boat.fullToastCooldown -= dt;
+
+  let nearest = null;
+  let nearestDist = RESCUE_RANGE;
+
+  for (const person of survivors) {
+    if (person.status !== "stranded") {
+      person.rescueProgress = 0;
+      continue;
+    }
+    const d = dist(boat.x, boat.y, person.x, person.y);
+    if (d <= nearestDist) {
+      nearestDist = d;
+      nearest = person;
+    }
+  }
+
+  boat.rescueTarget = nearest;
+
+  for (const person of survivors) {
+    if (person.status !== "stranded") continue;
+    if (person !== nearest) {
+      person.rescueProgress = Math.max(0, person.rescueProgress - dt * 1.8);
+      continue;
+    }
+
+    if (boat.onboard.length < BOAT_CAPACITY) {
+      if (keys.has("KeyE")) {
+        rescuePerson(person);
+        return;
+      }
+      person.rescueProgress = Math.min(1, person.rescueProgress + dt / RESCUE_HOLD_TIME);
+      if (person.rescueProgress >= 1) {
+        rescuePerson(person);
+        return;
+      }
+    } else {
+      person.rescueProgress = 0;
+      if (boat.fullToastCooldown <= 0) {
+        boat.fullToastCooldown = 1.1;
+        addFloatText(boat.x, boat.y - 32, "BOAT FULL — RETURN TO DOCK!", "#fbbf24");
+      }
+    }
+  }
+}
+
 function updateBoat(dt) {
   missionTime += dt;
   if (boat.hitCooldown > 0) boat.hitCooldown -= dt;
@@ -900,28 +974,8 @@ function updateBoat(dt) {
     }
   }
 
-  // Pick up stranded people at designated rescue locations
-  for (const person of survivors) {
-    if (person.status !== "stranded") continue;
-    if (dist(boat.x, boat.y, person.x, person.y) <= boat.radius + 24) {
-      if (boat.onboard.length < BOAT_CAPACITY) {
-        person.status = "onboard";
-        syncBoatOnboardVisuals();
-        score += 50;
-        addRipple(person.x, person.y, "rgba(253, 224, 71, 0.85)", 12, 58, 0.55);
-        addParticles(person.x, person.y, 10, "#fde047", 25, 90, 2, 4.2, 0.25, 0.5);
-        addFloatText(
-          person.x,
-          person.y - 24,
-          `${person.code} ONBOARD (${boat.onboard.length}/${BOAT_CAPACITY})`,
-          "#fde047"
-        );
-      } else if (boat.hitCooldown <= 0) {
-        boat.hitCooldown = 0.6;
-        addFloatText(boat.x, boat.y - 30, "BOAT FULL — RETURN TO DOCK!", "#fbbf24");
-      }
-    }
-  }
+  // Rescue interaction: throw line, hold near or press E to bring stranded people onboard
+  updateRescueInteraction(dt);
 
   // Drop off onboard people at Safe Dock & mark them as rescued
   const inDockZone =
@@ -1759,20 +1813,26 @@ function drawSurvivors() {
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Vivid floating distress status badge with person ID (e.g. "SOS • P1")
+    // Vivid floating distress status badge with person ID (or live rescue prompt when in range)
+    const isTarget = state === "playing" && boat.rescueTarget === person;
+    const isFull = isTarget && boat.onboard.length >= BOAT_CAPACITY;
     const badgeY = -31 + Math.sin(person.bobPhase * 1.4) * 2;
-    const badgeText = `SOS • ${person.code}`;
+    const badgeText = isTarget
+      ? isFull
+        ? "BOAT FULL!"
+        : `[E] RESCUE ${person.code}`
+      : `SOS • ${person.code}`;
     ctx.font = `bold 9.8px ${FONT}`;
-    const bw = Math.max(54, ctx.measureText(badgeText).width + 14);
-    ctx.fillStyle = "#dc2626";
+    const bw = Math.max(isTarget ? 78 : 54, ctx.measureText(badgeText).width + 14);
+    ctx.fillStyle = isTarget ? (isFull ? "#b45309" : "#047857") : "#dc2626";
     roundedRectPath(-bw / 2, badgeY - 9, bw, 17, 8);
     ctx.fill();
-    ctx.strokeStyle = "#fef08a";
+    ctx.strokeStyle = isTarget ? (isFull ? "#fde68a" : "#6ee7b7") : "#fef08a";
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
     // Downward pointer arrow beneath badge
-    ctx.fillStyle = "#fef08a";
+    ctx.fillStyle = isTarget ? (isFull ? "#fde68a" : "#6ee7b7") : "#fef08a";
     ctx.beginPath();
     ctx.moveTo(-4, badgeY + 8);
     ctx.lineTo(4, badgeY + 8);
@@ -1787,6 +1847,55 @@ function drawSurvivors() {
 
     ctx.restore();
   }
+}
+
+function drawRescueInteraction() {
+  if (state !== "playing" || !boat.rescueTarget) return;
+  const person = boat.rescueTarget;
+  if (person.status !== "stranded") return;
+
+  const isFull = boat.onboard.length >= BOAT_CAPACITY;
+  ctx.save();
+
+  // Rescue tow-line rope thrown from boat deck to the stranded person
+  if (!isFull) {
+    const midX = (boat.x + person.x) / 2;
+    const midY = (boat.y + person.y) / 2 + 8;
+    ctx.strokeStyle = "rgba(254, 240, 138, 0.92)";
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([6, 4]);
+    ctx.lineDashOffset = -timeElapsed * 42;
+    ctx.beginPath();
+    ctx.moveTo(boat.x, boat.y);
+    ctx.quadraticCurveTo(midX, midY, person.x, person.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Circular rescue progress ring filling up around the person
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.55)";
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(person.x, person.y, 24, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(person.x, person.y, 24, -Math.PI / 2, -Math.PI / 2 + person.rescueProgress * Math.PI * 2);
+    ctx.stroke();
+  } else {
+    // Amber ring signaling boat capacity is full
+    ctx.strokeStyle = "rgba(251, 191, 36, 0.78)";
+    ctx.lineWidth = 3;
+    ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    ctx.arc(person.x, person.y, 24, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  ctx.restore();
 }
 
 function drawGuidanceArrow() {
@@ -2421,8 +2530,8 @@ function drawHUD() {
 
   ctx.textAlign = "right";
   ctx.fillStyle = "#cbd5e1";
-  ctx.font = `600 11.5px ${FONT}`;
-  ctx.fillText("W/↑ Fwd • S/↓ Back • A/D or ←/→ Turn • Space Boost • P Pause • R Reset", WIDTH - 20, midY);
+  ctx.font = `600 11.2px ${FONT}`;
+  ctx.fillText("W/↑ Fwd • S/↓ Back • A/D ←/→ Turn • E Rescue • Space Boost • P Pause • R Reset", WIDTH - 18, midY);
 
   ctx.restore();
 }
@@ -2596,6 +2705,7 @@ function render() {
   drawRipplesAndParticles();
   drawIslandsAndRocks();
   drawSurvivors();
+  drawRescueInteraction();
   drawGuidanceArrow();
   drawBoat();
   drawFloatTexts();
@@ -2647,6 +2757,8 @@ window.addEventListener("keydown", (event) => {
   if (event.code === "KeyP" || event.code === "Escape") {
     if (state === "playing") state = "paused";
     else if (state === "paused") state = "playing";
+  } else if (event.code === "KeyE" && state === "playing" && boat.rescueTarget) {
+    rescuePerson(boat.rescueTarget);
   } else if (event.code === "KeyR") {
     if (state !== "title") resetGame("playing");
   } else if (event.code === "Enter" || event.code === "Space") {
