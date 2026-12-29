@@ -2771,7 +2771,7 @@ window.addEventListener("keydown", (event) => {
   if (event.code === "KeyP" || event.code === "Escape") {
     if (state === "playing") state = "paused";
     else if (state === "paused") state = "playing";
-  } else if (event.code === "KeyE" && state === "playing" && boat.rescueTarget) {
+  } else if (event.code === "KeyE" && state === "playing" && boat.rescueTarget && boat.onboard.length < BOAT_CAPACITY) {
     rescuePerson(boat.rescueTarget);
   } else if (event.code === "KeyR") {
     if (state !== "title") resetGame("playing");
@@ -2800,6 +2800,7 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 canvas.addEventListener("click", (event) => {
+  canvas.focus();
   const pos = toCanvasCoords(event);
   mouse.x = pos.x;
   mouse.y = pos.y;
