@@ -166,8 +166,8 @@ const shorelineRocks = [
 // Combined circular obstacle list for physics & spawning
 const obstacles = [...islands, ...shorelineRocks];
 
-// Game state
-let state = "title"; // "title" | "playing" | "paused" | "victory" | "gameover"
+// Game state ("title" | "playing" | "paused" | "level_complete" | "victory" | "gameover")
+let state = "title";
 let lastTimestamp = 0;
 let timeElapsed = 0;
 let missionTime = 0;
