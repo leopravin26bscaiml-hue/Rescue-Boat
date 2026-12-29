@@ -81,7 +81,10 @@ const currents = [
     h: 112,
     vx: 190,
     vy: 14,
+    yawStrength: 1.75,
+    directionLabel: "EAST →",
     label: "STRONG CURRENT",
+    active: false,
   },
   {
     x: 762,
@@ -90,7 +93,10 @@ const currents = [
     h: 290,
     vx: -10,
     vy: 195,
+    yawStrength: 1.85,
+    directionLabel: "SOUTH ↓",
     label: "DOWNDRAFT",
+    active: false,
   },
   {
     x: 360,
@@ -99,7 +105,10 @@ const currents = [
     h: 114,
     vx: -195,
     vy: -12,
+    yawStrength: 1.85,
+    directionLabel: "WEST ←",
     label: "RIP CURRENT",
+    active: false,
   },
 ];
 
@@ -110,7 +119,9 @@ const whirlpool = {
   radius: 92,
   pullStrength: 135,
   spinStrength: 215,
+  yawStrength: 2.35,
   angle: 0,
+  active: false,
 };
 
 // Coastal land hazards (shared collision & shoreline rendering)
@@ -207,6 +218,9 @@ const boat = {
   overSpeedDrag: 3.4,
   lateralGrip: 4.6,
   currentBlendRate: 5.0,
+  currentTorque: 0,
+  activeCurrentLabel: "",
+  activeCurrentDir: "",
   // Status
   hull: 100,
   maxHull: 100,
@@ -393,6 +407,11 @@ function resetGame(nextState = "playing") {
   boat.hitCooldown = 0;
   boat.inCurrent = false;
   boat.inWhirlpool = false;
+  boat.currentTorque = 0;
+  boat.activeCurrentLabel = "";
+  boat.activeCurrentDir = "";
+  for (const c of currents) c.active = false;
+  whirlpool.active = false;
 
   particles = [];
   ripples = [];
@@ -580,26 +599,49 @@ function updateBoat(dt) {
   boat.forwardSpeed = forwardVel;
   boat.speed = Math.hypot(boat.vx, boat.vy);
 
-  // Apply dangerous directional currents
+  // Apply dangerous directional currents (movement push + heading yaw torque)
   boat.inCurrent = false;
   boat.inWhirlpool = false;
+  boat.activeCurrentLabel = "";
+  boat.activeCurrentDir = "";
   let targetCurrentFx = 0;
   let targetCurrentFy = 0;
+  let targetCurrentTorque = 0;
 
   for (const c of currents) {
+    c.active = false;
     if (pointInRect(boat.x, boat.y, c)) {
+      c.active = true;
       boat.inCurrent = true;
-      targetCurrentFx += c.vx;
-      targetCurrentFy += c.vy;
+      boat.activeCurrentLabel = c.label;
+      boat.activeCurrentDir = c.directionLabel;
+
+      // Smooth edge-to-core falloff (58% at edge, 100% deep inside the stream)
+      const edgeX = Math.min(boat.x - c.x, c.x + c.w - boat.x) / Math.min(36, c.w * 0.5);
+      const edgeY = Math.min(boat.y - c.y, c.y + c.h - boat.y) / Math.min(36, c.h * 0.5);
+      const zoneDepth = clamp(Math.min(edgeX, edgeY), 0, 1);
+      const strengthFactor = 0.58 + 0.42 * zoneDepth;
+
+      targetCurrentFx += c.vx * strengthFactor;
+      targetCurrentFy += c.vy * strengthFactor;
+
+      // Cross-flow yaw torque twists the bow downstream when crossing a current
+      const flowAngle = Math.atan2(c.vy, c.vx);
+      const angleDiff = ((flowAngle - boat.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+      targetCurrentTorque += Math.sin(angleDiff) * c.yawStrength * strengthFactor;
     }
   }
 
-  // Apply whirlpool swirling current
+  // Apply whirlpool swirling current (inward pull + tangential push + rotational spin torque)
+  whirlpool.active = false;
   const wdx = whirlpool.x - boat.x;
   const wdy = whirlpool.y - boat.y;
   const wDist = Math.hypot(wdx, wdy);
   if (wDist < whirlpool.radius) {
+    whirlpool.active = true;
     boat.inWhirlpool = true;
+    boat.activeCurrentLabel = "WHIRLPOOL";
+    boat.activeCurrentDir = "SPIRAL PULL!";
     const intensity = 1 - wDist / whirlpool.radius;
     const nx = wDist > 0.01 ? wdx / wDist : 0;
     const ny = wDist > 0.01 ? wdy / wDist : 0;
@@ -607,18 +649,26 @@ function updateBoat(dt) {
     const ty = nx;
     targetCurrentFx += nx * whirlpool.pullStrength * (0.45 + intensity) + tx * whirlpool.spinStrength * (0.55 + intensity * 0.7);
     targetCurrentFy += ny * whirlpool.pullStrength * (0.45 + intensity) + ty * whirlpool.spinStrength * (0.55 + intensity * 0.7);
+    targetCurrentTorque += (0.85 + intensity * 1.15) * whirlpool.yawStrength;
   }
 
-  // Smoothly blend external current momentum when entering/exiting current zones
+  // Smoothly blend external current momentum & directional torque
   const curBlend = 1 - Math.exp(-boat.currentBlendRate * dt);
   boat.currentVx += (targetCurrentFx - boat.currentVx) * curBlend;
   boat.currentVy += (targetCurrentFy - boat.currentVy) * curBlend;
+  boat.currentTorque += (targetCurrentTorque - boat.currentTorque) * curBlend;
   if (Math.hypot(boat.currentVx, boat.currentVy) < 0.8 && targetCurrentFx === 0 && targetCurrentFy === 0) {
     boat.currentVx = 0;
     boat.currentVy = 0;
   }
+  if (Math.abs(boat.currentTorque) < 0.01 && targetCurrentTorque === 0) {
+    boat.currentTorque = 0;
+  }
 
-  // Move boat
+  // Apply rotational twist from currents (player can still counter-steer)
+  boat.angle += boat.currentTorque * dt;
+
+  // Move boat (player propulsion + current drift)
   boat.x += (boat.vx + boat.currentVx) * dt;
   boat.y += (boat.vy + boat.currentVy) * dt;
 
@@ -1185,15 +1235,15 @@ function drawCurrents() {
     ctx.save();
     roundedRectPath(c.x, c.y, c.w, c.h, 18);
 
-    // Darker rushing water tint
-    ctx.fillStyle = "rgba(7, 24, 44, 0.46)";
+    // Darker rushing water tint (intensifies while boat is inside)
+    ctx.fillStyle = c.active ? "rgba(124, 45, 18, 0.34)" : "rgba(7, 24, 44, 0.46)";
     ctx.fill();
 
     // Foaming turbulent edge outline
     ctx.setLineDash([12, 8]);
-    ctx.lineDashOffset = -timeElapsed * 44;
-    ctx.lineWidth = 2.6;
-    ctx.strokeStyle = "rgba(251, 146, 60, 0.78)";
+    ctx.lineDashOffset = -timeElapsed * (c.active ? 68 : 44);
+    ctx.lineWidth = c.active ? 3.4 : 2.6;
+    ctx.strokeStyle = c.active ? "rgba(253, 186, 116, 0.98)" : "rgba(251, 146, 60, 0.78)";
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -1645,6 +1695,30 @@ function drawBoat() {
     ctx.stroke();
   }
 
+  // Visual current-push vector arrow showing how the water is pushing the boat
+  const driftMag = Math.hypot(boat.currentVx, boat.currentVy);
+  if (driftMag > 20) {
+    const driftAngle = Math.atan2(boat.currentVy, boat.currentVx);
+    const arrowLen = clamp(24 + driftMag * 0.16, 30, 58);
+    ctx.save();
+    ctx.rotate(driftAngle);
+    ctx.strokeStyle = boat.inWhirlpool ? "rgba(252, 165, 165, 0.92)" : "rgba(253, 186, 116, 0.92)";
+    ctx.fillStyle = boat.inWhirlpool ? "#f87171" : "#fb923c";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(16, 0);
+    ctx.lineTo(arrowLen, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(arrowLen + 7, 0);
+    ctx.lineTo(arrowLen - 3, -5.5);
+    ctx.lineTo(arrowLen - 3, 5.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
   ctx.rotate(boat.angle);
   const thrustStretch = 1 + Math.max(0, boat.throttleLevel) * (boat.boosting ? 0.045 : 0.02);
   const turnSquash = 1 - Math.abs(boat.lean) * 0.055;
@@ -1980,12 +2054,12 @@ function drawHUD() {
   let statusColor = "#e0f2fe";
 
   if (currentAlert === "whirlpool") {
-    statusText = "⚠ WHIRLPOOL — BOOST OUT!";
+    statusText = "⚠ WHIRLPOOL — SPIRAL PULL!";
     statusBg = Math.sin(timeElapsed * 14) > 0 ? "rgba(185, 28, 28, 0.96)" : "rgba(127, 29, 29, 0.94)";
     statusBorder = "#fca5a5";
     statusColor = "#fef2f2";
   } else if (currentAlert === "current") {
-    statusText = "⚠ STRONG CURRENT!";
+    statusText = `⚠ ${boat.activeCurrentLabel || "STRONG CURRENT"} — ${boat.activeCurrentDir || "PUSHING!"}`;
     statusBg = Math.sin(timeElapsed * 12) > 0 ? "rgba(194, 65, 12, 0.95)" : "rgba(124, 45, 18, 0.94)";
     statusBorder = "#fdba74";
     statusColor = "#fff7ed";
